@@ -1,3 +1,10 @@
+# ACM 5 manual alert forwarding, single active hub.
+# Deploy IN PLACE of the original policy (same resource names and placement).
+# Starts in inform mode. Set the parent remediationAction to enforce to apply.
+# Prerequisites: namespace policies + ManagedClusterSetBinding; ACM addon creates
+# and rotates forwarding secrets in each monitoring namespace. See README.
+# Discovery uses the ACM 5 agent Deployment flags, not a hardcoded hub ID.
+# No live hub/DR validation has been performed.
 apiVersion: policy.open-cluster-management.io/v1
 kind: Policy
 metadata:
@@ -5,191 +12,259 @@ metadata:
   namespace: policies
 spec:
   disabled: false
-
-  # Start in inform mode. After checking placement and compliance
-  # details, change the parent policy to enforce.
   remediationAction: inform
-
   policy-templates:
-    # ============================================================
-    # PLATFORM MONITORING
-    # ============================================================
-    - objectDefinition:
-        apiVersion: policy.open-cluster-management.io/v1
-        kind: ConfigurationPolicy
-        metadata:
-          name: acm50-platform-alert-forwarding
-        spec:
-          remediationAction: inform
-          severity: medium
+  - objectDefinition:
+      apiVersion: policy.open-cluster-management.io/v1
+      kind: ConfigurationPolicy
+      metadata:
+        name: acm50-platform-alert-forwarding
+      spec:
+        remediationAction: inform
+        severity: medium
+        object-templates-raw: |
+          {{- /* Read the ACM 5 agent's exact settings; never guess a hub suffix.
+               Discovery is cluster-wide to support a changed addon namespace after DR.
+               Exactly one non-deleting, non-scaled-down candidate is required. */ -}}
+          {{- $candidates := list -}}
+          {{- $flags := list "hub-alertmanager-url" "hub-alertmanager-ca-secret" "hub-alertmanager-cert-secret" "hub-alertmanager-accessor-secret" -}}
+          {{- range $deployment := (lookup "apps/v1" "Deployment" "" "").items -}}
+            {{- if and (not $deployment.metadata.deletionTimestamp) (ne (toString (dig "spec" "replicas" 1 $deployment)) "0") -}}
+              {{- range $container := $deployment.spec.template.spec.containers -}}
+                {{- $settings := dict -}}
+                {{- $pending := "" -}}
+                {{- range $arg := concat (default (list) $container.command) (default (list) $container.args) -}}
+                  {{- if $pending -}}
+                    {{- $_ := set $settings $pending $arg -}}
+                    {{- $pending = "" -}}
+                  {{- else -}}
+                    {{- range $flag := $flags -}}
+                      {{- if eq $arg (printf "--%s" $flag) -}}
+                        {{- $pending = $flag -}}
+                      {{- else if hasPrefix (printf "--%s=" $flag) $arg -}}
+                        {{- $_ := set $settings $flag (trimPrefix (printf "--%s=" $flag) $arg) -}}
+                      {{- end -}}
+                    {{- end -}}
+                  {{- end -}}
+                {{- end -}}
+                {{- if and (hasKey $settings "hub-alertmanager-url") (hasKey $settings "hub-alertmanager-ca-secret") (hasKey $settings "hub-alertmanager-cert-secret") (hasKey $settings "hub-alertmanager-accessor-secret") -}}
+                  {{- $candidates = append $candidates $settings -}}
+                {{- end -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+          {{- if ne (len $candidates) 1 -}}
+            {{- fail (printf "Expected exactly one active ACM 5 agent container with all four hub-alertmanager flags; found %d. Check addon rollout or DR registration; retire the old hub agent before applying this single-active-hub policy." (len $candidates)) -}}
+          {{- end -}}
+          {{- $settings := first $candidates -}}
+          {{- $endpoint := index $settings "hub-alertmanager-url" -}}
+          {{- $url := urlParse $endpoint -}}
+          {{- if or (ne $url.scheme "https") (empty $url.host) (not (empty $url.userinfo)) (not (empty $url.query)) (not (empty $url.fragment)) -}}
+            {{- fail "The ACM agent must advertise an absolute HTTPS alertmanager URL without userinfo, query, or fragment. An empty URL (forwarding disabled) cannot be used for manual forwarding." -}}
+          {{- end -}}
+          {{- $ca := index $settings "hub-alertmanager-ca-secret" -}}
+          {{- $cert := index $settings "hub-alertmanager-cert-secret" -}}
+          {{- $token := index $settings "hub-alertmanager-accessor-secret" -}}
+          {{- if or (empty $ca) (empty $cert) (empty $token) -}}
+            {{- fail "The ACM agent has empty alert forwarding secret names." -}}
+          {{- end -}}
+          {{- $namespace := "openshift-monitoring" -}}
+          {{- /* Secrets remain owned and rotated by ACM. Check keys without copying
+               secret contents into the monitoring ConfigMap or error messages. */ -}}
+          {{- range $required := list (dict "name" $token "keys" (list "token")) (dict "name" $ca "keys" (list "ca.crt")) (dict "name" $cert "keys" (list "tls.crt" "tls.key")) -}}
+            {{- $secret := lookup "v1" "Secret" $namespace $required.name -}}
+            {{- range $key := $required.keys -}}
+              {{- if empty (dig "data" $key "" $secret) -}}
+                {{- fail (printf "Waiting for ACM secret %s/%s with nonempty key %s" $namespace $required.name $key) -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+          {{- $cm := lookup "v1" "ConfigMap" $namespace "cluster-monitoring-config" -}}
+          {{- $current := (dig "data" "config.yaml" "{}" $cm) | fromYaml -}}
+          {{- if not (kindIs "map" $current) -}}
+            {{- fail "Existing monitoring config.yaml must be a YAML mapping; refusing to replace it." -}}
+          {{- end -}}
+          {{- $prometheus := default (dict) (index $current "prometheusK8s") -}}
+          {{- if not (kindIs "map" $prometheus) -}}
+            {{- fail "Existing Prometheus configuration must be a mapping." -}}
+          {{- end -}}
+          {{- $existing := default (list) (index $prometheus "additionalAlertmanagerConfigs") -}}
+          {{- if not (kindIs "slice" $existing) -}}
+            {{- fail "Existing additionalAlertmanagerConfigs must be a list." -}}
+          {{- end -}}
+          {{- /* Own all standard ACM accessor entries for a SINGLE active hub.
+               Remove previous-hub entries, preserving other external destinations. */ -}}
+          {{- $destinations := list -}}
+          {{- range $entry := $existing -}}
+            {{- $accessor := dig "bearerToken" "name" "" $entry -}}
+            {{- if not (or (eq $accessor "observability-alertmanager-accessor") (hasPrefix "observability-alertmanager-accessor-" $accessor) (eq $accessor $token)) -}}
+              {{- $destinations = append $destinations $entry -}}
+            {{- end -}}
+          {{- end -}}
+          {{- $tls := dict "ca" (dict "key" "ca.crt" "name" $ca) "cert" (dict "key" "tls.crt" "name" $cert) "key" (dict "key" "tls.key" "name" $cert) "insecureSkipVerify" false -}}
+          {{- $destination := dict "apiVersion" "v2" "bearerToken" (dict "key" "token" "name" $token) "pathPrefix" (default "/" $url.path) "scheme" "https" "staticConfigs" (list $url.host) "tlsConfig" $tls -}}
+          {{- $_ := set $prometheus "additionalAlertmanagerConfigs" (append $destinations $destination) -}}
+          {{- $_ := set $current "prometheusK8s" $prometheus -}}
+          {{- $_ := set $current "enableUserWorkload" true -}}
+          - complianceType: musthave
+            objectDefinition:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: cluster-monitoring-config
+                namespace: openshift-monitoring
+                annotations:
+                  observability.open-cluster-management.io/unmanaged: "true"
+              data:
+                config.yaml: |
+                  {{ $current | toYaml | autoindent }}
+        evaluationInterval:
+          compliant: 1m
+          noncompliant: 30s
+  - objectDefinition:
+      apiVersion: policy.open-cluster-management.io/v1
+      kind: ConfigurationPolicy
+      metadata:
+        name: acm50-user-workload-alert-forwarding
+      spec:
+        remediationAction: inform
+        severity: medium
+        object-templates-raw: |
+          {{- /* Read the ACM 5 agent's exact settings; never guess a hub suffix.
+               Discovery is cluster-wide to support a changed addon namespace after DR.
+               Exactly one non-deleting, non-scaled-down candidate is required. */ -}}
+          {{- $candidates := list -}}
+          {{- $flags := list "hub-alertmanager-url" "hub-alertmanager-ca-secret" "hub-alertmanager-cert-secret" "hub-alertmanager-accessor-secret" -}}
+          {{- range $deployment := (lookup "apps/v1" "Deployment" "" "").items -}}
+            {{- if and (not $deployment.metadata.deletionTimestamp) (ne (toString (dig "spec" "replicas" 1 $deployment)) "0") -}}
+              {{- range $container := $deployment.spec.template.spec.containers -}}
+                {{- $settings := dict -}}
+                {{- $pending := "" -}}
+                {{- range $arg := concat (default (list) $container.command) (default (list) $container.args) -}}
+                  {{- if $pending -}}
+                    {{- $_ := set $settings $pending $arg -}}
+                    {{- $pending = "" -}}
+                  {{- else -}}
+                    {{- range $flag := $flags -}}
+                      {{- if eq $arg (printf "--%s" $flag) -}}
+                        {{- $pending = $flag -}}
+                      {{- else if hasPrefix (printf "--%s=" $flag) $arg -}}
+                        {{- $_ := set $settings $flag (trimPrefix (printf "--%s=" $flag) $arg) -}}
+                      {{- end -}}
+                    {{- end -}}
+                  {{- end -}}
+                {{- end -}}
+                {{- if and (hasKey $settings "hub-alertmanager-url") (hasKey $settings "hub-alertmanager-ca-secret") (hasKey $settings "hub-alertmanager-cert-secret") (hasKey $settings "hub-alertmanager-accessor-secret") -}}
+                  {{- $candidates = append $candidates $settings -}}
+                {{- end -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+          {{- if ne (len $candidates) 1 -}}
+            {{- fail (printf "Expected exactly one active ACM 5 agent container with all four hub-alertmanager flags; found %d. Check addon rollout or DR registration; retire the old hub agent before applying this single-active-hub policy." (len $candidates)) -}}
+          {{- end -}}
+          {{- $settings := first $candidates -}}
+          {{- $endpoint := index $settings "hub-alertmanager-url" -}}
+          {{- $url := urlParse $endpoint -}}
+          {{- if or (ne $url.scheme "https") (empty $url.host) (not (empty $url.userinfo)) (not (empty $url.query)) (not (empty $url.fragment)) -}}
+            {{- fail "The ACM agent must advertise an absolute HTTPS alertmanager URL without userinfo, query, or fragment. An empty URL (forwarding disabled) cannot be used for manual forwarding." -}}
+          {{- end -}}
+          {{- $ca := index $settings "hub-alertmanager-ca-secret" -}}
+          {{- $cert := index $settings "hub-alertmanager-cert-secret" -}}
+          {{- $token := index $settings "hub-alertmanager-accessor-secret" -}}
+          {{- if or (empty $ca) (empty $cert) (empty $token) -}}
+            {{- fail "The ACM agent has empty alert forwarding secret names." -}}
+          {{- end -}}
+          {{- $namespace := "openshift-user-workload-monitoring" -}}
+          {{- /* Secrets remain owned and rotated by ACM. Check keys without copying
+               secret contents into the monitoring ConfigMap or error messages. */ -}}
+          {{- range $required := list (dict "name" $token "keys" (list "token")) (dict "name" $ca "keys" (list "ca.crt")) (dict "name" $cert "keys" (list "tls.crt" "tls.key")) -}}
+            {{- $secret := lookup "v1" "Secret" $namespace $required.name -}}
+            {{- range $key := $required.keys -}}
+              {{- if empty (dig "data" $key "" $secret) -}}
+                {{- fail (printf "Waiting for ACM secret %s/%s with nonempty key %s" $namespace $required.name $key) -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+          {{- $cm := lookup "v1" "ConfigMap" $namespace "user-workload-monitoring-config" -}}
+          {{- $current := (dig "data" "config.yaml" "{}" $cm) | fromYaml -}}
+          {{- if not (kindIs "map" $current) -}}
+            {{- fail "Existing monitoring config.yaml must be a YAML mapping; refusing to replace it." -}}
+          {{- end -}}
+          {{- $prometheus := default (dict) (index $current "prometheus") -}}
+          {{- if not (kindIs "map" $prometheus) -}}
+            {{- fail "Existing Prometheus configuration must be a mapping." -}}
+          {{- end -}}
+          {{- $existing := default (list) (index $prometheus "additionalAlertmanagerConfigs") -}}
+          {{- if not (kindIs "slice" $existing) -}}
+            {{- fail "Existing additionalAlertmanagerConfigs must be a list." -}}
+          {{- end -}}
+          {{- /* Own all standard ACM accessor entries for a SINGLE active hub.
+               Remove previous-hub entries, preserving other external destinations. */ -}}
+          {{- $destinations := list -}}
+          {{- range $entry := $existing -}}
+            {{- $accessor := dig "bearerToken" "name" "" $entry -}}
+            {{- if not (or (eq $accessor "observability-alertmanager-accessor") (hasPrefix "observability-alertmanager-accessor-" $accessor) (eq $accessor $token)) -}}
+              {{- $destinations = append $destinations $entry -}}
+            {{- end -}}
+          {{- end -}}
+          {{- $tls := dict "ca" (dict "key" "ca.crt" "name" $ca) "cert" (dict "key" "tls.crt" "name" $cert) "key" (dict "key" "tls.key" "name" $cert) "insecureSkipVerify" false -}}
+          {{- $destination := dict "apiVersion" "v2" "bearerToken" (dict "key" "token" "name" $token) "pathPrefix" (default "/" $url.path) "scheme" "https" "staticConfigs" (list $url.host) "tlsConfig" $tls -}}
+          {{- $_ := set $prometheus "additionalAlertmanagerConfigs" (append $destinations $destination) -}}
+          {{- $_ := set $current "prometheus" $prometheus -}}
 
-          object-templates-raw: |
-            {{- /*
-              Read the current platform monitoring configuration
-              on the managed cluster.
-            */ -}}
-            {{- $cm := lookup "v1" "ConfigMap" "openshift-monitoring" "cluster-monitoring-config" -}}
-            {{- $current := (dig "data" "config.yaml" "{}" $cm) | fromYaml -}}
-
-            {{- /*
-              Configuration owned by this policy.
-
-              This list contains your hub destination. Include any
-              additional destinations that must also be retained.
-            */ -}}
-            {{- $desired := `
-            enableUserWorkload: true
-            prometheusK8s:
-              additionalAlertmanagerConfigs:
-                - apiVersion: v2
-                  bearerToken:
-                    key: token
-                    name: observability-alertmanager-accessor-e0c434b6cc8a477d87f
-                  pathPrefix: /api/alertmanager/v2/default
-                  scheme: https
-                  staticConfigs:
-                    - observatorium-api-open-cluster-management-observability.apps.rosa.bu-hub.vsd1.p3.openshiftapps.com
-                  tlsConfig:
-                    ca:
-                      key: ca.crt
-                      name: hub-mtls-ca-e0c434b6cc8a477d87f
-                    cert:
-                      key: tls.crt
-                      name: hub-mtls-cert-e0c434b6cc8a477d87f
-                    insecureSkipVerify: false
-                    key:
-                      key: tls.key
-                      name: hub-mtls-cert-e0c434b6cc8a477d87f
-            ` | fromYaml -}}
-
-            {{- /*
-              Desired values take precedence. Preserve other existing
-              monitoring configuration through the merge.
-            */ -}}
-            {{- $rendered := merge $desired $current -}}
-
-            - complianceType: musthave
-              objectDefinition:
-                apiVersion: v1
-                kind: ConfigMap
-                metadata:
-                  name: cluster-monitoring-config
-                  namespace: openshift-monitoring
-                  annotations:
-                    observability.open-cluster-management.io/unmanaged: "true"
-                data:
-                  config.yaml: |
-                    {{ $rendered | toYaml | autoindent }}
-
-    # ============================================================
-    # USER-WORKLOAD MONITORING
-    # ============================================================
-    - objectDefinition:
-        apiVersion: policy.open-cluster-management.io/v1
-        kind: ConfigurationPolicy
-        metadata:
-          name: acm50-user-workload-alert-forwarding
-        spec:
-          remediationAction: inform
-          severity: medium
-
-          object-templates-raw: |
-            {{- /*
-              Read the current user-workload monitoring configuration
-              on the managed cluster.
-            */ -}}
-            {{- $cm := lookup "v1" "ConfigMap" "openshift-user-workload-monitoring" "user-workload-monitoring-config" -}}
-            {{- $current := (dig "data" "config.yaml" "{}" $cm) | fromYaml -}}
-
-            {{- /*
-              Configuration owned by this policy.
-
-              Referenced secrets must exist in the
-              openshift-user-workload-monitoring namespace.
-            */ -}}
-            {{- $desired := `
-            prometheus:
-              additionalAlertmanagerConfigs:
-                - apiVersion: v2
-                  bearerToken:
-                    key: token
-                    name: observability-alertmanager-accessor-e0c434b6cc8a477d87f
-                  pathPrefix: /api/alertmanager/v2/default
-                  scheme: https
-                  staticConfigs:
-                    - observatorium-api-open-cluster-management-observability.apps.rosa.bu-hub.vsd1.p3.openshiftapps.com
-                  tlsConfig:
-                    ca:
-                      key: ca.crt
-                      name: hub-mtls-ca-e0c434b6cc8a477d87f
-                    cert:
-                      key: tls.crt
-                      name: hub-mtls-cert-e0c434b6cc8a477d87f
-                    insecureSkipVerify: false
-                    key:
-                      key: tls.key
-                      name: hub-mtls-cert-e0c434b6cc8a477d87f
-            ` | fromYaml -}}
-
-            {{- $rendered := merge $desired $current -}}
-
-            - complianceType: musthave
-              objectDefinition:
-                apiVersion: v1
-                kind: ConfigMap
-                metadata:
-                  name: user-workload-monitoring-config
-                  namespace: openshift-user-workload-monitoring
-                  annotations:
-                    observability.open-cluster-management.io/unmanaged: "true"
-                data:
-                  config.yaml: |
-                    {{ $rendered | toYaml | autoindent }}
-
-    # ============================================================
-    # TEST ALERT
-    # ============================================================
-    - objectDefinition:
-        apiVersion: policy.open-cluster-management.io/v1
-        kind: ConfigurationPolicy
-        metadata:
-          name: acm50-alert-forwarding-test-alert
-        spec:
-          remediationAction: inform
-          severity: low
-
-          object-templates:
-            - complianceType: musthave
-              objectDefinition:
-                apiVersion: v1
-                kind: Namespace
-                metadata:
-                  name: acm-alert-forward-test
-
-            - complianceType: musthave
-              objectDefinition:
-                apiVersion: monitoring.coreos.com/v1
-                kind: PrometheusRule
-                metadata:
-                  name: acm-alert-forwarding-test
-                  namespace: acm-alert-forward-test
+          - complianceType: musthave
+            objectDefinition:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: user-workload-monitoring-config
+                namespace: openshift-user-workload-monitoring
+                annotations:
+                  observability.open-cluster-management.io/unmanaged: "true"
+              data:
+                config.yaml: |
+                  {{ $current | toYaml | autoindent }}
+        evaluationInterval:
+          compliant: 1m
+          noncompliant: 30s
+  - objectDefinition:
+      apiVersion: policy.open-cluster-management.io/v1
+      kind: ConfigurationPolicy
+      metadata:
+        name: acm50-alert-forwarding-test-alert
+      spec:
+        remediationAction: inform
+        severity: low
+        object-templates:
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: acm-alert-forward-test
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: monitoring.coreos.com/v1
+            kind: PrometheusRule
+            metadata:
+              name: acm-alert-forwarding-test
+              namespace: acm-alert-forward-test
+              labels:
+                openshift.io/prometheus-rule-evaluation-scope: leaf-prometheus
+            spec:
+              groups:
+              - name: acm-alert-forwarding-test
+                rules:
+                - alert: ACMAlertForwardingTest
+                  expr: vector(1)
+                  for: 1m
                   labels:
-                    openshift.io/prometheus-rule-evaluation-scope: leaf-prometheus
-                spec:
-                  groups:
-                    - name: acm-alert-forwarding-test
-                      rules:
-                        - alert: ACMAlertForwardingTest
-                          expr: vector(1)
-                          for: 1m
-                          labels:
-                            severity: info
-                            test_cluster: bu-aro-central
-                          annotations:
-                            summary: "ACM 5.0 alert forwarding test"
-                            description: >-
-                              Test alert created by an ACM policy to verify
-                              user-workload alert forwarding to the hub.
+                    severity: info
+                    test_cluster: '{{ fromClusterClaim "id.openshift.io" }}'
+                  annotations:
+                    summary: ACM 5.0 alert forwarding test
+                    description: Test alert created by an ACM policy to verify user-workload alert forwarding to the hub.
 ---
 apiVersion: cluster.open-cluster-management.io/v1beta1
 kind: Placement
@@ -198,10 +273,10 @@ metadata:
   namespace: policies
 spec:
   predicates:
-    - requiredClusterSelector:
-        labelSelector:
-          matchLabels:
-            acm-alert-forward-test: "true"
+  - requiredClusterSelector:
+      labelSelector:
+        matchLabels:
+          acm-alert-forward-test: 'true'
 ---
 apiVersion: policy.open-cluster-management.io/v1
 kind: PlacementBinding
@@ -213,6 +288,6 @@ placementRef:
   kind: Placement
   name: acm50-alert-forwarding-test
 subjects:
-  - apiGroup: policy.open-cluster-management.io
-    kind: Policy
-    name: acm50-alert-forwarding-test
+- apiGroup: policy.open-cluster-management.io
+  kind: Policy
+  name: acm50-alert-forwarding-test
