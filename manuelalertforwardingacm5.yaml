@@ -1,0 +1,218 @@
+apiVersion: policy.open-cluster-management.io/v1
+kind: Policy
+metadata:
+  name: acm50-alert-forwarding-test
+  namespace: acm-alert-test
+spec:
+  disabled: false
+
+  # Start in inform mode. After checking placement and compliance
+  # details, change the parent policy to enforce.
+  remediationAction: inform
+
+  policy-templates:
+    # ============================================================
+    # PLATFORM MONITORING
+    # ============================================================
+    - objectDefinition:
+        apiVersion: policy.open-cluster-management.io/v1
+        kind: ConfigurationPolicy
+        metadata:
+          name: acm50-platform-alert-forwarding
+        spec:
+          remediationAction: inform
+          severity: medium
+
+          object-templates-raw: |
+            {{- /*
+              Read the current platform monitoring configuration
+              on the managed cluster.
+            */ -}}
+            {{- $cm := lookup "v1" "ConfigMap" "openshift-monitoring" "cluster-monitoring-config" -}}
+            {{- $current := (dig "data" "config.yaml" "{}" $cm) | fromYaml -}}
+
+            {{- /*
+              Configuration owned by this policy.
+
+              This list contains your hub destination. Include any
+              additional destinations that must also be retained.
+            */ -}}
+            {{- $desired := `
+            enableUserWorkload: true
+            prometheusK8s:
+              additionalAlertmanagerConfigs:
+                - apiVersion: v2
+                  bearerToken:
+                    key: token
+                    name: observability-alertmanager-accessor-e0c434b6cc8a477d87f
+                  pathPrefix: /api/alertmanager/v2/default
+                  scheme: https
+                  staticConfigs:
+                    - observatorium-api-open-cluster-management-observability.apps.rosa.bu-hub.vsd1.p3.openshiftapps.com
+                  tlsConfig:
+                    ca:
+                      key: ca.crt
+                      name: hub-mtls-ca-e0c434b6cc8a477d87f
+                    cert:
+                      key: tls.crt
+                      name: hub-mtls-cert-e0c434b6cc8a477d87f
+                    insecureSkipVerify: false
+                    key:
+                      key: tls.key
+                      name: hub-mtls-cert-e0c434b6cc8a477d87f
+            ` | fromYaml -}}
+
+            {{- /*
+              Desired values take precedence. Preserve other existing
+              monitoring configuration through the merge.
+            */ -}}
+            {{- $rendered := merge $desired $current -}}
+
+            - complianceType: musthave
+              objectDefinition:
+                apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: cluster-monitoring-config
+                  namespace: openshift-monitoring
+                  annotations:
+                    observability.open-cluster-management.io/unmanaged: "true"
+                data:
+                  config.yaml: |
+                    {{ $rendered | toYaml | autoindent }}
+
+    # ============================================================
+    # USER-WORKLOAD MONITORING
+    # ============================================================
+    - objectDefinition:
+        apiVersion: policy.open-cluster-management.io/v1
+        kind: ConfigurationPolicy
+        metadata:
+          name: acm50-user-workload-alert-forwarding
+        spec:
+          remediationAction: inform
+          severity: medium
+
+          object-templates-raw: |
+            {{- /*
+              Read the current user-workload monitoring configuration
+              on the managed cluster.
+            */ -}}
+            {{- $cm := lookup "v1" "ConfigMap" "openshift-user-workload-monitoring" "user-workload-monitoring-config" -}}
+            {{- $current := (dig "data" "config.yaml" "{}" $cm) | fromYaml -}}
+
+            {{- /*
+              Configuration owned by this policy.
+
+              Referenced secrets must exist in the
+              openshift-user-workload-monitoring namespace.
+            */ -}}
+            {{- $desired := `
+            prometheus:
+              additionalAlertmanagerConfigs:
+                - apiVersion: v2
+                  bearerToken:
+                    key: token
+                    name: observability-alertmanager-accessor-e0c434b6cc8a477d87f
+                  pathPrefix: /api/alertmanager/v2/default
+                  scheme: https
+                  staticConfigs:
+                    - observatorium-api-open-cluster-management-observability.apps.rosa.bu-hub.vsd1.p3.openshiftapps.com
+                  tlsConfig:
+                    ca:
+                      key: ca.crt
+                      name: hub-mtls-ca-e0c434b6cc8a477d87f
+                    cert:
+                      key: tls.crt
+                      name: hub-mtls-cert-e0c434b6cc8a477d87f
+                    insecureSkipVerify: false
+                    key:
+                      key: tls.key
+                      name: hub-mtls-cert-e0c434b6cc8a477d87f
+            ` | fromYaml -}}
+
+            {{- $rendered := merge $desired $current -}}
+
+            - complianceType: musthave
+              objectDefinition:
+                apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: user-workload-monitoring-config
+                  namespace: openshift-user-workload-monitoring
+                  annotations:
+                    observability.open-cluster-management.io/unmanaged: "true"
+                data:
+                  config.yaml: |
+                    {{ $rendered | toYaml | autoindent }}
+
+    # ============================================================
+    # TEST ALERT
+    # ============================================================
+    - objectDefinition:
+        apiVersion: policy.open-cluster-management.io/v1
+        kind: ConfigurationPolicy
+        metadata:
+          name: acm50-alert-forwarding-test-alert
+        spec:
+          remediationAction: inform
+          severity: low
+
+          object-templates:
+            - complianceType: musthave
+              objectDefinition:
+                apiVersion: v1
+                kind: Namespace
+                metadata:
+                  name: acm-alert-forward-test
+
+            - complianceType: musthave
+              objectDefinition:
+                apiVersion: monitoring.coreos.com/v1
+                kind: PrometheusRule
+                metadata:
+                  name: acm-alert-forwarding-test
+                  namespace: acm-alert-forward-test
+                  labels:
+                    openshift.io/prometheus-rule-evaluation-scope: leaf-prometheus
+                spec:
+                  groups:
+                    - name: acm-alert-forwarding-test
+                      rules:
+                        - alert: ACMAlertForwardingTest
+                          expr: vector(1)
+                          for: 1m
+                          labels:
+                            severity: info
+                            test_cluster: bu-aro-central
+                          annotations:
+                            summary: "ACM 5.0 alert forwarding test"
+                            description: >-
+                              Test alert created by an ACM policy to verify
+                              user-workload alert forwarding to the hub.
+---
+apiVersion: cluster.open-cluster-management.io/v1beta1
+kind: Placement
+metadata:
+  name: acm50-alert-forwarding-test
+  namespace: acm-alert-test
+spec:
+  predicates:
+    - requiredClusterSelector:
+        labelSelector:
+          matchLabels:
+            acm-alert-forward-test: "true"
+---
+apiVersion: policy.open-cluster-management.io/v1
+kind: PlacementBinding
+metadata:
+  name: acm50-alert-forwarding-test
+  namespace: acm-alert-test
+placementRef:
+  apiGroup: cluster.open-cluster-management.io
+  kind: Placement
+  name: acm50-alert-forwarding-test
+subjects:
+  - apiGroup: policy.open-cluster-management.io
+    kind: Policy
+    name: acm50-alert-forwarding-test
