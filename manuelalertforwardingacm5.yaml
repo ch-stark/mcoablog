@@ -172,7 +172,7 @@ spec:
                 kind: PrometheusRule
                 metadata:
                   name: acm-alert-forwarding-test
-                  namespace: policies
+                  namespace: acm-alert-forward-test
                   labels:
                     openshift.io/prometheus-rule-evaluation-scope: leaf-prometheus
                 spec:
